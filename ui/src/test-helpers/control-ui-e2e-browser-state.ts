@@ -243,8 +243,8 @@ export function readControlUiE2eBrowserState() {
               ? {
                   label: safeValue(sendLabel, [
                     "Send message",
-                    "Write a message to send.",
-                    "Sending message...",
+                    "Type a message first.",
+                    "Sending message…",
                     "Loading chat",
                   ]),
                   labelLength: sendLabel?.length ?? 0,

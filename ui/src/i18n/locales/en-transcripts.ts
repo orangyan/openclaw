@@ -16,6 +16,7 @@ const enTranscripts = {
     beforeFilter: "Started before",
     filterHint:
       "Search titles, source IDs, saved summaries, and transcript text. Dates use UTC. Provider, account, and agent IDs are exact matches. Source meeting URLs and private source metadata are not searched.",
+    filterHintShort: "Dates use UTC. IDs must match exactly.",
     filter: "Filter",
     clearFilters: "Clear filters",
     pagination: "Transcript pages",
@@ -30,7 +31,7 @@ const enTranscripts = {
     forbiddenHint:
       "This connection needs operator read access and permission to read the shared archive. Ask a Gateway administrator to review your access.",
     loadError: "Could not load transcripts",
-    disconnected: "Connect to the Gateway to read meeting transcripts.",
+    disconnected: "Reconnect to read meeting transcripts.",
     unknown: "Unknown",
     unattributed: "Agent not recorded",
     savedCount: "{count} saved utterances",
