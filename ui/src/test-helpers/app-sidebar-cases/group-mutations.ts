@@ -315,6 +315,7 @@ describe("AppSidebar group mutation collapsed state", () => {
           ),
         );
         expect(toast.querySelector(".app-toast__description")?.textContent).toBe("Try again.");
+        expect(toast.querySelector('.app-toast[role="alert"]')).not.toBeNull();
         toast.remove();
       }
     },
@@ -368,7 +369,7 @@ describe("AppSidebar group mutation collapsed state", () => {
     gatewayHarness.publish({
       hello: {
         auth: { role: "operator", scopes: ["operator.write"] },
-        features: { methods: ["sessions.groups.put"] },
+        features: { methods: ["sessions.groups.create"] },
       } as ApplicationGatewaySnapshot["hello"],
     });
     await sidebar.updateComplete;

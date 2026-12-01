@@ -7,6 +7,7 @@ import { formatUiError } from "../lib/format-error.ts";
 import { readSessionMethodAccess } from "../lib/session-method-access.ts";
 import type { SessionOwnerOption } from "../lib/session-owner.ts";
 import { resolveSessionRenamePatch } from "../lib/session-rename.ts";
+import { sessionDeleteConfirmationMessage } from "../lib/sessions/session-delete-confirmation.ts";
 import { isSubagentSessionKey, resolveUiSessionRowAgentId } from "../lib/sessions/session-key.ts";
 import {
   formatPreservedWorktreeConfirmation,
@@ -24,7 +25,7 @@ import { showInputDialog } from "./input-dialog.tsx";
 import {
   confirmWithBoundAutomations,
   withBoundAutomationNotice,
-} from "./session-automation-confirm.ts";
+} from "./session-automation-confirm.tsx";
 import type { SessionMenuAction } from "./session-menu-solid.tsx";
 import { archiveSessionsWithUndo } from "./session-organizer-archive.runtime.ts";
 import {
@@ -58,6 +59,7 @@ export { patchSession } from "./session-organizer-patch.runtime.ts";
 
 export { setSessionInvolvement } from "./session-organizer-batch-mutations.ts";
 export {
+  archiveSessionGroupWithUndo,
   archiveSessionWithUndo,
   confirmRunningSessionsArchive,
   promoteSession,
@@ -123,7 +125,7 @@ export async function deleteSessionsBatch(
     rows,
     {
       title: t("sessionsView.deleteSessionsTitle", { count: String(rows.length) }),
-      message: t("sessionsView.deleteSessionsConfirm"),
+      message: sessionDeleteConfirmationMessage(rows),
       skipPreference: sessionDeleteSkipPreference(scope),
     },
     scope,
@@ -168,7 +170,10 @@ export async function deleteSessionsBatch(
     }
     if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
       if (result.preservedWorktrees.length > 0) {
-        showToast({ message: formatPreservedWorktreesNotice(result.preservedWorktrees) });
+        showToast({
+          severity: undefined,
+          message: formatPreservedWorktreesNotice(result.preservedWorktrees),
+        });
       }
       return;
     }
@@ -254,6 +259,11 @@ async function moveSessionRowsToCategory(
     if (!result) {
       return null;
     }
+    if (category !== null) {
+      for (const row of result) {
+        deps.pruneSidebarSessionEntry(row.key);
+      }
+    }
     successful.push(...result);
     start = end;
   }
@@ -274,16 +284,21 @@ export async function runBatchSessionAction(
         await acknowledgeUnreadHiddenRuns(deps, rows, scope);
       }
       break;
-    case "move-to-group":
-      await moveSessionRowsToCategory(
-        deps,
-        rows.filter(
-          (row) => (row.category ?? null) !== action.category || needsGroupPromotion(row),
-        ),
-        action.category,
-        scope,
-      );
+    case "move-to-group": {
+      if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
+        return;
+      }
+      const toMove: SidebarRecentSession[] = [];
+      for (const row of rows) {
+        if ((row.category ?? null) !== action.category || needsGroupPromotion(row)) {
+          toMove.push(row);
+        } else if (action.category !== null) {
+          deps.pruneSidebarSessionEntry(row.key);
+        }
+      }
+      await moveSessionRowsToCategory(deps, toMove, action.category, scope);
       break;
+    }
     case "toggle-archived":
       if (rows.every((row) => row.archived === true)) {
         await patchSessionRows(deps, rows, { archived: false }, scope, { sessionScope: true });
@@ -319,17 +334,21 @@ export async function renameSession(
   if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
     return;
   }
+  const canSubmit = () =>
+    readSessionMethodAccess(scope.gateway.snapshot, {
+      method: "sessions.patch",
+      params: { key: session.key, label: null },
+      sessionScope: true,
+      session,
+      allowDeferred: true,
+    }).allowed;
+  if (!canSubmit()) {
+    return;
+  }
   await showInputDialog({
     signal: deps.sessionData.sessionDraftSignal,
     gateway: scope.gateway,
-    canSubmit: () =>
-      readSessionMethodAccess(scope.gateway.snapshot, {
-        method: "sessions.patch",
-        params: { key: session.key, label: null },
-        sessionScope: true,
-        session,
-        allowDeferred: true,
-      }).allowed,
+    canSubmit,
     title: t("sessionsView.renameSessionPrompt"),
     defaultValue: session.renameValue,
     submit: async (value) => {
@@ -408,11 +427,13 @@ export async function createSessionGroup(
   // roster can page them out or replace a key, so it cannot authorize the move.
   if (sessions.length > 0) {
     if (sessions.length === 1) {
+      const session = sessions[0]!;
       return patchSession(
         deps,
-        sessions[0]!,
-        { category: name, ...(needsGroupPromotion(sessions[0]!) ? { sidebarRoot: true } : {}) },
+        session,
+        { category: name, ...(needsGroupPromotion(session) ? { sidebarRoot: true } : {}) },
         scope,
+        { onConfirmed: () => deps.pruneSidebarSessionEntry(session.key) },
       );
     }
     const successful = await moveSessionRowsToCategory(deps, sessions, name, scope);
@@ -432,7 +453,7 @@ export async function assignSessionCategory(
   session: SessionActionRow,
   category: string | null,
   scope: SidebarSessionMutationScope,
-  options: { resolveSession?: () => SessionActionRow | null } = {},
+  options: { resolveSession?: () => SessionActionRow | null; unpinOnMove?: boolean } = {},
 ): Promise<SidebarSessionMutationResult> {
   if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
     return "stale";
@@ -447,11 +468,17 @@ export async function assignSessionCategory(
   const currentSession = options.resolveSession ? options.resolveSession() : session;
   if (!currentSession) {
     showToast({
+      severity: catalogChanged ? "error" : undefined,
       message: t(catalogChanged ? "sessionsView.newGroupMoveSkipped" : "common.refresh"),
     });
     return "failed";
   }
+  // Keep the session in Pinned until its shared placement is durable, including queued moves.
+  const unpin = options.unpinOnMove
+    ? () => deps.pruneSidebarSessionEntry(currentSession.key)
+    : undefined;
   if ((currentSession.category ?? null) === category && !needsGroupPromotion(currentSession)) {
+    unpin?.();
     return "completed";
   }
   return patchSession(
@@ -459,14 +486,15 @@ export async function assignSessionCategory(
     currentSession,
     { category, ...(needsGroupPromotion(currentSession) ? { sidebarRoot: true } : {}) },
     scope,
+    { onConfirmed: unpin },
   );
 }
 
-export async function forkSession(
+export async function createChildSession(
   deps: SessionActionHost,
   session: SessionActionRow,
   scope: SidebarSessionMutationScope,
-  options: { title?: string } = {},
+  options: { fork: boolean; title?: string },
 ): Promise<SidebarSessionMutationResult> {
   if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
     return "stale";
@@ -475,9 +503,13 @@ export async function forkSession(
   const createParams = {
     parentSessionKey: session.key,
     ...(options.title?.trim() ? { label: options.title.trim() } : {}),
-    fork: true,
-    ...((session.gatewayHasActiveRun ?? session.hasActiveRun)
-      ? { forkFrom: "last-completed" as const }
+    ...(options.fork
+      ? {
+          fork: true,
+          ...((session.gatewayHasActiveRun ?? session.hasActiveRun)
+            ? { forkFrom: "last-completed" as const }
+            : {}),
+        }
       : {}),
     agentId,
   };
@@ -578,7 +610,7 @@ export async function deleteSession(
     [session],
     {
       title: t("sessionsView.deleteSessionTitle", { session: session.label }),
-      message: t("sessionsView.deleteSessionConfirm"),
+      message: sessionDeleteConfirmationMessage([session]),
       ...(options.offerSkip ? { skipPreference: sessionDeleteSkipPreference(scope) } : {}),
     },
     scope,
@@ -625,7 +657,10 @@ export async function deleteSession(
     }
     if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
       if (outcome.worktreePreserved) {
-        showToast({ message: formatPreservedWorktreesNotice([outcome.worktreePreserved]) });
+        showToast({
+          severity: undefined,
+          message: formatPreservedWorktreesNotice([outcome.worktreePreserved]),
+        });
       }
       return;
     }
@@ -654,18 +689,18 @@ export async function deleteSession(
         // Reconnect cancels the worktree prompt, not the confirmed deletion.
         // Report the preserved worktree without using the retired client.
         if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
-          showToast({
-            message: formatPreservedWorktreesNotice([preserved]),
-          });
+          showToast({ severity: undefined, message: formatPreservedWorktreesNotice([preserved]) });
           return;
         }
         if (removeWorktree) {
           const result = await scope.client.request<WorktreesRemoveResult>("worktrees.remove", {
             id: preserved.id,
             force: true,
+            retryPreserved: true,
           });
-          if (result.snapshotError) {
-            deps.sessionData.publishSessionMutationError(scope, result.snapshotError);
+          const error = result.preserved?.reason ?? result.snapshotError;
+          if (error) {
+            deps.sessionData.publishSessionMutationError(scope, error);
           }
         }
       }
